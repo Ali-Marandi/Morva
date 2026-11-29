@@ -253,6 +253,7 @@ def validate_repository_against_evidence(
     required_components: tuple[str, ...] = (),
 ) -> tuple[str, ...]:
     blockers = list(validate_repository(rule_pack_version, required_components=required_components))
+    current_suite_hash = regression_suite_hash(rule_pack_version)
     cases_by_component: dict[str, list[RegressionCase]] = {}
     for case in load_cases(rule_pack_version):
         cases_by_component.setdefault(case.component_code, []).append(case)
@@ -270,6 +271,11 @@ def validate_repository_against_evidence(
                 f"missing rule evidence for golden case {case.case_id}" for case in component_cases
             )
             continue
+        if evidence.regression_suite_hash != current_suite_hash:
+            blockers.extend(
+                f"rule evidence for golden case {case.case_id} regression suite hash mismatch"
+                for case in component_cases
+            )
         source = session.get(LegalSourceRecord, evidence.legal_source_id)
         if source is None:
             blockers.extend(
