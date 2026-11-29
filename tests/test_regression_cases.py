@@ -350,6 +350,58 @@ def test_load_cases_rejects_case_ids_with_surrounding_whitespace(monkeypatch, tm
         load_cases("1405.1")
 
 
+
+
+def test_evidence_validation_rejects_stale_regression_suite_hash_for_every_case(monkeypatch):
+    first_case = _case("tax-stale-suite-first")
+    second_case = _case("tax-stale-suite-second")
+    monkeypatch.setattr(
+        "morva.rules.regression_cases.load_cases",
+        lambda _version: (first_case, second_case),
+    )
+
+    with _session() as session:
+        source = LegalSourceRecord(
+            citation="Synthetic authority source",
+            issuer="Synthetic issuer",
+            adoption_date="2026-01-01",
+            effective_from="2026-01-01",
+            document_hash="a" * 64,
+            status="approved",
+        )
+        session.add(source)
+        session.flush()
+        session.add(
+            RuleEvidenceRecord(
+                rule_pack_version="1405.1",
+                component_code="TAX",
+                legal_source_id=source.id,
+                issuer=source.issuer,
+                article="1",
+                clause=None,
+                population_scope="all",
+                source_hash=source.document_hash,
+                regression_suite_hash="0" * 64,
+                status="approved",
+                reviewed_by="reviewer",
+                approved_by="approver",
+                approved_at=datetime(2026, 1, 3),
+            )
+        )
+        session.commit()
+
+        blockers = validate_repository_against_evidence(
+            session,
+            "1405.1",
+            required_components=("TAX",),
+        )
+
+    assert blockers == (
+        "rule evidence for golden case tax-stale-suite-first regression suite hash mismatch",
+        "rule evidence for golden case tax-stale-suite-second regression suite hash mismatch",
+    )
+
+
 @pytest.mark.parametrize(
     ("evidence_status", "source_status", "expected_blocker"),
     [
@@ -389,6 +441,7 @@ def test_evidence_approval_state_is_checked_for_every_case(
                 population_scope="all",
                 source_hash=source.document_hash,
                 regression_suite_hash="c" * 64,
+                regression_suite_hash=regression_suite_hash("1405.1"),
                 status=evidence_status,
                 reviewed_by="reviewer",
                 approved_by="approver",
