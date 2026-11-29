@@ -545,7 +545,7 @@ def test_evidence_approval_state_is_checked_for_every_case(
                 clause=None,
                 population_scope="all",
                 source_hash=source.document_hash,
-                regression_suite_hash="c" * 64,
+                regression_suite_hash=regression_suite_hash("1405.1"),
                 status=evidence_status,
                 reviewed_by="reviewer",
                 approved_by="approver",
