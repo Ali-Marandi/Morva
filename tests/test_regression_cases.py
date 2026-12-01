@@ -459,3 +459,62 @@ def test_evidence_approval_state_is_checked_for_every_case(
         expected_blocker.format(case_id=first_case.case_id),
         expected_blocker.format(case_id=second_case.case_id),
     )
+
+def test_evidence_validation_uses_one_golden_snapshot_for_hash_and_cases(monkeypatch):
+    first_snapshot = (_case("tax-snapshot-first"),)
+    later_snapshot = (_case("tax-snapshot-later", legal_article="2"),)
+
+    monkeypatch.setattr(
+        "morva.rules.regression_cases.load_cases",
+        lambda _version: first_snapshot,
+    )
+    expected_suite_hash = regression_suite_hash("1405.1")
+
+    calls = 0
+
+    def changing_loader(_version):
+        nonlocal calls
+        calls += 1
+        return first_snapshot if calls == 1 else later_snapshot
+
+    monkeypatch.setattr("morva.rules.regression_cases.load_cases", changing_loader)
+
+    with _session() as session:
+        source = LegalSourceRecord(
+            citation="Synthetic authority source",
+            issuer="Synthetic issuer",
+            adoption_date="2026-01-01",
+            effective_from="2026-01-01",
+            document_hash="a" * 64,
+            status="approved",
+        )
+        session.add(source)
+        session.flush()
+        session.add(
+            RuleEvidenceRecord(
+                rule_pack_version="1405.1",
+                component_code="TAX",
+                legal_source_id=source.id,
+                issuer=source.issuer,
+                article="1",
+                clause=None,
+                population_scope="all",
+                source_hash=source.document_hash,
+                regression_suite_hash=expected_suite_hash,
+                status="approved",
+                reviewed_by="reviewer",
+                approved_by="approver",
+                approved_at=datetime(2026, 1, 3),
+            )
+        )
+        session.commit()
+
+        blockers = validate_repository_against_evidence(
+            session,
+            "1405.1",
+            required_components=("TAX",),
+        )
+
+    assert calls == 1
+    assert blockers == ()
+
