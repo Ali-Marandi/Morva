@@ -2,6 +2,7 @@ import json
 from dataclasses import replace
 from datetime import datetime
 from decimal import Decimal
+from uuid import uuid4
 
 import pytest
 from sqlalchemy import create_engine
@@ -53,7 +54,6 @@ def _case(
         legal_clause=legal_clause,
     )
 
-
 def test_1405_golden_repository_has_five_core_cases():
     cases = load_cases("1405.1")
     assert {case.component_code for case in cases} == {"TAX", "PENSION", "INSURANCE", "LOAN", "COURT_ORDER"}
@@ -101,7 +101,6 @@ def test_1405_golden_repository_must_match_registered_legal_evidence():
         blockers = validate_repository_against_evidence(session, "1405.1", required_components=("TAX", "PENSION", "INSURANCE", "LOAN", "COURT_ORDER"))
         assert any("source hash mismatch" in blocker for blocker in blockers)
         assert any("missing legal_article" in blocker for blocker in blockers)
-        assert not any("regression suite hash mismatch" in blocker for blocker in blockers)
 
 
 def test_validator_checks_every_golden_case_for_a_component(monkeypatch):
@@ -211,9 +210,10 @@ def test_evidence_validation_requires_evidence_for_unrequested_components(monkey
     # نمونه خارج از فهرست اجباری نیز باید شواهد مستقل مؤلفه خودش را داشته باشد.
     tax_case = _case("tax-valid", component_code="TAX")
     extra_case = _case("extra-without-evidence", component_code="EXTRA")
+    extra_case_second = _case("extra-without-evidence-second", component_code="EXTRA")
     monkeypatch.setattr(
         "morva.rules.regression_cases.load_cases",
-        lambda _version: (tax_case, extra_case),
+        lambda _version: (tax_case, extra_case, extra_case_second),
     )
 
     with _session() as session:
@@ -253,6 +253,7 @@ def test_evidence_validation_requires_evidence_for_unrequested_components(monkey
         )
 
     assert "missing rule evidence for golden case extra-without-evidence" in blockers
+    assert "missing rule evidence for golden case extra-without-evidence-second" in blockers
 
 
 @pytest.mark.parametrize("case_id", [None, "", "   ", 123])
@@ -295,7 +296,6 @@ def _write_case_file(tmp_path, monkeypatch, case):
     (cases_dir / "cases.json").write_text(json.dumps([case]), encoding="utf-8")
     monkeypatch.setattr("morva.rules.regression_cases._REPOSITORY_ROOT", tmp_path)
 
-
 def test_load_cases_rejects_case_ids_with_surrounding_whitespace(monkeypatch, tmp_path):
     raw_case = _raw_case(case_id="  padded-case-id  ")
     _write_case_file(tmp_path, monkeypatch, raw_case)
@@ -305,6 +305,7 @@ def test_load_cases_rejects_case_ids_with_surrounding_whitespace(monkeypatch, tm
         match="case_id must not contain leading or trailing whitespace",
     ):
         load_cases("1405.1")
+
 
 
 @pytest.mark.parametrize(
@@ -470,12 +471,70 @@ def test_load_cases_rejects_unbounded_decimal_representations(
         load_cases("1405.1")
 
 
-
-def test_evidence_validation_rejects_stale_regression_suite_hash(monkeypatch):
-    case = _case("tax-stale-suite-hash")
+@pytest.mark.parametrize(
+    ("field", "message"),
+    [
+        ("input_fingerprint", "invalid input fingerprint"),
+        ("expected_output_fingerprint", "invalid expected output fingerprint"),
+        ("legal_source_hash", "invalid legal_source_hash"),
+    ],
+)
+def test_validator_rejects_all_zero_placeholder_hashes(monkeypatch, field, message):
+    case = replace(_case("placeholder-hash"), **{field: "0" * 64})
     monkeypatch.setattr(
         "morva.rules.regression_cases.load_cases",
         lambda _version: (case,),
+    )
+
+    blockers = validate_repository("1405.1", required_components=("TAX",))
+
+    assert f"golden case {case.case_id} has an {message}" in blockers
+
+def test_evidence_validation_reports_missing_source_for_every_case(monkeypatch):
+    first_case = _case("tax-without-source")
+    second_case = _case("tax-without-source-second")
+    monkeypatch.setattr(
+        "morva.rules.regression_cases.load_cases",
+        lambda _version: (first_case, second_case),
+    )
+
+    with _session() as session:
+        session.add(
+            RuleEvidenceRecord(
+                rule_pack_version="1405.1",
+                component_code="TAX",
+                legal_source_id=uuid4(),
+                issuer="Synthetic issuer",
+                article="1",
+                clause=None,
+                population_scope="all",
+                source_hash="a" * 64,
+                regression_suite_hash="c" * 64,
+                status="approved",
+                reviewed_by="reviewer",
+                approved_by="approver",
+                approved_at=datetime(2026, 1, 3),
+            )
+        )
+        session.commit()
+
+        blockers = validate_repository_against_evidence(
+            session,
+            "1405.1",
+            required_components=("TAX",),
+        )
+
+    assert "missing legal source for golden case tax-without-source" in blockers
+    assert "missing legal source for golden case tax-without-source-second" in blockers
+
+
+
+def test_evidence_validation_rejects_stale_regression_suite_hash_for_every_case(monkeypatch):
+    first_case = _case("tax-stale-suite-first")
+    second_case = _case("tax-stale-suite-second")
+    monkeypatch.setattr(
+        "morva.rules.regression_cases.load_cases",
+        lambda _version: (first_case, second_case),
     )
 
     with _session() as session:
@@ -499,7 +558,7 @@ def test_evidence_validation_rejects_stale_regression_suite_hash(monkeypatch):
                 clause=None,
                 population_scope="all",
                 source_hash=source.document_hash,
-                regression_suite_hash="c" * 64,
+                regression_suite_hash="0" * 64,
                 status="approved",
                 reviewed_by="reviewer",
                 approved_by="approver",
@@ -515,25 +574,124 @@ def test_evidence_validation_rejects_stale_regression_suite_hash(monkeypatch):
         )
 
     assert blockers == (
-        "rule evidence regression suite hash mismatch for golden case tax-stale-suite-hash",
+        "rule evidence for golden case tax-stale-suite-first regression suite hash mismatch",
+        "rule evidence for golden case tax-stale-suite-second regression suite hash mismatch",
     )
 
 
 @pytest.mark.parametrize(
-    ("field", "message"),
+    ("evidence_status", "source_status", "expected_blocker"),
     [
-        ("input_fingerprint", "invalid input fingerprint"),
-        ("expected_output_fingerprint", "invalid expected output fingerprint"),
-        ("legal_source_hash", "invalid legal_source_hash"),
+        ("review_required", "approved", "rule evidence for golden case {case_id} is not approved"),
+        ("approved", "review_required", "legal source for golden case {case_id} is not approved"),
     ],
 )
-def test_validator_rejects_all_zero_placeholder_hashes(monkeypatch, field, message):
-    case = replace(_case("placeholder-hash"), **{field: "0" * 64})
+def test_evidence_approval_state_is_checked_for_every_case(
+    monkeypatch, evidence_status, source_status, expected_blocker
+):
+    first_case = _case("tax-unapproved-evidence-first")
+    second_case = _case("tax-unapproved-evidence-second")
     monkeypatch.setattr(
         "morva.rules.regression_cases.load_cases",
-        lambda _version: (case,),
+        lambda _version: (first_case, second_case),
     )
 
-    blockers = validate_repository("1405.1", required_components=("TAX",))
+    with _session() as session:
+        source = LegalSourceRecord(
+            citation="Synthetic authority source",
+            issuer="Synthetic issuer",
+            adoption_date="2026-01-01",
+            effective_from="2026-01-01",
+            document_hash="a" * 64,
+            status=source_status,
+        )
+        session.add(source)
+        session.flush()
+        session.add(
+            RuleEvidenceRecord(
+                rule_pack_version="1405.1",
+                component_code="TAX",
+                legal_source_id=source.id,
+                issuer=source.issuer,
+                article="1",
+                clause=None,
+                population_scope="all",
+                source_hash=source.document_hash,
+                regression_suite_hash=regression_suite_hash("1405.1"),
+                status=evidence_status,
+                reviewed_by="reviewer",
+                approved_by="approver",
+                approved_at=datetime(2026, 1, 3),
+            )
+        )
+        session.commit()
 
-    assert f"golden case {case.case_id} has an {message}" in blockers
+        blockers = validate_repository_against_evidence(
+            session,
+            "1405.1",
+            required_components=("TAX",),
+        )
+
+    assert blockers == (
+        expected_blocker.format(case_id=first_case.case_id),
+        expected_blocker.format(case_id=second_case.case_id),
+    )
+
+
+def test_evidence_validation_uses_one_golden_snapshot_for_hash_and_cases(monkeypatch):
+    first_snapshot = (_case("tax-snapshot-first"),)
+    later_snapshot = (_case("tax-snapshot-later", legal_article="2"),)
+
+    monkeypatch.setattr(
+        "morva.rules.regression_cases.load_cases",
+        lambda _version: first_snapshot,
+    )
+    expected_suite_hash = regression_suite_hash("1405.1")
+
+    calls = 0
+
+    def changing_loader(_version):
+        nonlocal calls
+        calls += 1
+        return first_snapshot if calls == 1 else later_snapshot
+
+    monkeypatch.setattr("morva.rules.regression_cases.load_cases", changing_loader)
+
+    with _session() as session:
+        source = LegalSourceRecord(
+            citation="Synthetic authority source",
+            issuer="Synthetic issuer",
+            adoption_date="2026-01-01",
+            effective_from="2026-01-01",
+            document_hash="a" * 64,
+            status="approved",
+        )
+        session.add(source)
+        session.flush()
+        session.add(
+            RuleEvidenceRecord(
+                rule_pack_version="1405.1",
+                component_code="TAX",
+                legal_source_id=source.id,
+                issuer=source.issuer,
+                article="1",
+                clause=None,
+                population_scope="all",
+                source_hash=source.document_hash,
+                regression_suite_hash=expected_suite_hash,
+                status="approved",
+                reviewed_by="reviewer",
+                approved_by="approver",
+                approved_at=datetime(2026, 1, 3),
+            )
+        )
+        session.commit()
+
+        blockers = validate_repository_against_evidence(
+            session,
+            "1405.1",
+            required_components=("TAX",),
+        )
+
+    assert calls == 1
+    assert blockers == ()

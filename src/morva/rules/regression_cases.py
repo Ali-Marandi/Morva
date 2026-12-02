@@ -199,15 +199,22 @@ def load_cases(rule_pack_version: str) -> tuple[RegressionCase, ...]:
     return tuple(cases)
 
 
-def regression_suite_hash(rule_pack_version: str) -> str:
-    cases = load_cases(rule_pack_version)
+def _regression_suite_hash_for_cases(cases: tuple[RegressionCase, ...]) -> str:
     canonical = [_canonical_case(case) for case in cases]
     payload = json.dumps(canonical, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
 
 
-def validate_repository(rule_pack_version: str, *, required_components: tuple[str, ...] = ()) -> tuple[str, ...]:
-    cases = load_cases(rule_pack_version)
+def regression_suite_hash(rule_pack_version: str) -> str:
+    return _regression_suite_hash_for_cases(load_cases(rule_pack_version))
+
+
+def _validate_cases(
+    cases: tuple[RegressionCase, ...],
+    rule_pack_version: str,
+    *,
+    required_components: tuple[str, ...] = (),
+) -> tuple[str, ...]:
     blockers: list[str] = []
     required = required_components or REQUIRED_1405_COMPONENTS
 
@@ -259,18 +266,31 @@ def validate_repository(rule_pack_version: str, *, required_components: tuple[st
     return tuple(blockers)
 
 
+
+def validate_repository(rule_pack_version: str, *, required_components: tuple[str, ...] = ()) -> tuple[str, ...]:
+    return _validate_cases(
+        load_cases(rule_pack_version),
+        rule_pack_version,
+        required_components=required_components,
+    )
+
+
 def validate_repository_against_evidence(
     session: Session,
     rule_pack_version: str,
     *,
     required_components: tuple[str, ...] = (),
 ) -> tuple[str, ...]:
-    blockers = list(validate_repository(rule_pack_version, required_components=required_components))
+    # Read one immutable repository snapshot so validation and its evidence hash
+    # cannot describe different on-disk versions of the golden corpus.
+    cases = load_cases(rule_pack_version)
+    blockers = list(
+        _validate_cases(cases, rule_pack_version, required_components=required_components)
+    )
+    current_suite_hash = _regression_suite_hash_for_cases(cases)
     cases_by_component: dict[str, list[RegressionCase]] = {}
-    for case in load_cases(rule_pack_version):
+    for case in cases:
         cases_by_component.setdefault(case.component_code, []).append(case)
-
-    current_suite_hash = regression_suite_hash(rule_pack_version)
 
     # شواهد هر مؤلفه‌ای که در مخزن نمونه دارد باید بررسی شود؛ نه فقط مؤلفه‌های اجباری.
     for component, component_cases in cases_by_component.items():
@@ -287,7 +307,7 @@ def validate_repository_against_evidence(
             continue
         if evidence.regression_suite_hash != current_suite_hash:
             blockers.extend(
-                f"rule evidence regression suite hash mismatch for golden case {case.case_id}"
+                f"rule evidence for golden case {case.case_id} regression suite hash mismatch"
                 for case in component_cases
             )
         source = session.get(LegalSourceRecord, evidence.legal_source_id)
